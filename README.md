@@ -94,6 +94,32 @@ Countries take a code or a name (`de`, `germany`, `ger`), cities a name (`--city
 - Needs Linux with nftables, iproute2, Python 3, curl 7.62+ and wireguard-tools. `install.sh` pulls the missing ones
   on Debian / Raspberry Pi OS.
 
+## Monitoring
+
+If `/var/lib/prometheus/node-exporter` exists (node_exporter's textfile directory), exitvpn writes `exitvpn.prom`
+there every minute:
+
+| Metric | |
+|---|---|
+| `exitvpn_mode{mode}` | 1 for the active mode |
+| `exitvpn_tunnel_up` | tunnel interface exists |
+| `exitvpn_handshake_age_seconds` | seconds since the last WireGuard handshake |
+| `exitvpn_server_info{hostname,country,city}` | current NordVPN server |
+| `exitvpn_killswitch_blocked_packets_total` | exit packets the kill switch rejected |
+| `exitvpn_dns_redirected_packets_total` | DNS packets sent through the tunnel |
+| `exitvpn_reconnects_total` | reconnects by the health check |
+
+To ship them to Grafana Cloud (free tier is plenty) with [Alloy](https://grafana.com/docs/alloy/latest/set-up/install/linux/):
+
+```sh
+sudo install -d /var/lib/prometheus/node-exporter
+sudo install -m640 -g alloy /dev/stdin /etc/alloy/grafana-cloud-token   # paste the token, Ctrl-D
+# copy grafana/config.alloy to /etc/alloy/config.alloy, fill in <REMOTE_WRITE_URL> and <INSTANCE_ID>
+sudo systemctl restart alloy
+```
+
+Then import `grafana/exitvpn.json` in Grafana (Dashboards, New, Import).
+
 ## Uninstall
 
 ```sh

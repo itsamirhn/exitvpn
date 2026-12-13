@@ -1,0 +1,46 @@
+local.file "grafana_cloud_token" {
+  filename  = "/etc/alloy/grafana-cloud-token"
+  is_secret = true
+}
+
+prometheus.remote_write "grafanacloud" {
+  endpoint {
+    url = "<REMOTE_WRITE_URL>"
+
+    basic_auth {
+      username = "<INSTANCE_ID>"
+      password = local.file.grafana_cloud_token.content
+    }
+  }
+}
+
+prometheus.exporter.unix "node" {
+  set_collectors = ["textfile", "netdev", "systemd"]
+
+  textfile {
+    directory = "/var/lib/prometheus/node-exporter"
+  }
+
+  netdev {
+    device_include = "^(nord0|warp0)$"
+  }
+
+  systemd {
+    unit_include = "exitvpn.*"
+  }
+}
+
+discovery.relabel "node" {
+  targets = prometheus.exporter.unix.node.targets
+
+  rule {
+    target_label = "instance"
+    replacement  = constants.hostname
+  }
+}
+
+prometheus.scrape "node" {
+  targets         = discovery.relabel.node.output
+  scrape_interval = "60s"
+  forward_to      = [prometheus.remote_write.grafanacloud.receiver]
+}

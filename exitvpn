@@ -14,6 +14,7 @@ STATE = f"{DIR}/state.json"
 TS = "tailscale0"
 TABLE, PREF, PROTO = "200", "5300", "77"
 STALE = 180
+METRICS = "/var/lib/prometheus/node-exporter/exitvpn.prom"
 NORD_API = "https://api.nordvpn.com/v1"
 CURL = ["curl", "-gfsS", "-m", "20", "--doh-url", "https://9.9.9.9/dns-query"]
 NORD = dict(ifname="nord0", key=f"{DIR}/nord.key", dns="103.86.96.100", mtu=1420, v6=False)
@@ -212,6 +213,40 @@ def apply(st, force=False):
     for other in BACKENDS.values():
         if other is not b and link_exists(other["ifname"]):
             run("ip", "link", "del", other["ifname"])
+    write_metrics(st)
+
+
+def nft_packets(chain):
+    out = run("nft", "list", "chain", "inet", "exitvpn", chain, check=False)
+    return int(out.split("packets ")[1].split()[0]) if "packets " in out else 0
+
+
+def write_metrics(st):
+    if not os.path.isdir(os.path.dirname(METRICS)):
+        return
+    mode, b = st["mode"], BACKENDS.get(st["mode"])
+    up = bool(b) and link_exists(b["ifname"])
+    age = handshake_age(b["ifname"]) if up else None
+    m = [("exitvpn_mode", "gauge", "Active mode", [(f'mode="{x}"', int(x == mode))
+                                                  for x in ("nord", "warp", "block", "direct")]),
+         ("exitvpn_tunnel_up", "gauge", "Tunnel interface exists", [("", int(up))]),
+         ("exitvpn_killswitch_blocked_packets_total", "counter", "Exit packets rejected by the kill switch",
+          [("", nft_packets("forward"))]),
+         ("exitvpn_dns_redirected_packets_total", "counter", "DNS packets sent through the tunnel",
+          [("", nft_packets("dns"))]),
+         ("exitvpn_reconnects_total", "counter", "Reconnects by the health check", [("", st.get("reconnects", 0))])]
+    if age is not None:
+        m.append(("exitvpn_handshake_age_seconds", "gauge", "Seconds since the last handshake", [("", round(age))]))
+    if mode == "nord":
+        s = st["nord"]
+        m.append(("exitvpn_server_info", "gauge", "Current NordVPN server",
+                  [(f'hostname="{s["hostname"]}",country="{s["country"]}",city="{s["city"]}"', 1)]))
+    text = "".join(f"# HELP {n} {h}\n# TYPE {n} {t}\n" + "".join(f"{n}{{{l}}} {v}\n" if l else f"{n} {v}\n"
+                                                              for l, v in vals) for n, t, h, vals in m)
+    with open(METRICS + ".tmp", "w") as f:
+        f.write(text)
+    os.chmod(METRICS + ".tmp", 0o644)
+    os.replace(METRICS + ".tmp", METRICS)
 
 
 def handshake_age(ifname):
@@ -244,8 +279,7 @@ def cmd_status(st, a):
     if mode == "direct":
         print("killswitch: off")
     else:
-        out = run("nft", "list", "chain", "inet", "exitvpn", "forward", check=False)
-        print(f"killswitch: on, {out.split('packets ')[1].split()[0] if 'packets ' in out else '?'} packets blocked")
+        print(f"killswitch: on, {nft_packets('forward')} packets blocked")
     if mode == "block":
         return
     via = ["--interface", b["ifname"]] if b else []
@@ -319,6 +353,7 @@ def cmd_check(st, a):
         starting = age is None and link_exists(i) and time.time() - since < STALE
         if not starting and (age is None or age > STALE):
             log(f"{i} has no recent handshake, reconnecting")
+            st["reconnects"] = st.get("reconnects", 0) + 1
             a.same = False
             return cmd_restart(st, a)
     apply(st)
