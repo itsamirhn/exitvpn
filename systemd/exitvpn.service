@@ -1,0 +1,12 @@
+[Unit]
+Description=Route Tailscale exit-node traffic through NordVPN/WARP with a kill switch
+Before=tailscaled.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/exitvpn apply
+
+[Install]
+WantedBy=multi-user.target

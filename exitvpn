@@ -1,0 +1,353 @@
+#!/usr/bin/python3
+"""Route Tailscale exit-node traffic through NordVPN or Cloudflare WARP, with a kill switch.
+
+modes:
+  nord    exit traffic goes through NordVPN (NordLynx); no tunnel, no internet
+  warp    exit traffic goes through Cloudflare WARP (IPv4 and IPv6)
+  block   exit clients get no internet
+  direct  plain exit node, no VPN
+"""
+import argparse, fcntl, json, os, subprocess, sys, time
+
+DIR = "/etc/exitvpn"
+STATE = f"{DIR}/state.json"
+TS = "tailscale0"
+TABLE, PREF, PROTO = "200", "5300", "77"
+STALE = 180
+NORD_API = "https://api.nordvpn.com/v1"
+CURL = ["curl", "-gfsS", "-m", "20", "--doh-url", "https://9.9.9.9/dns-query"]
+NORD = dict(ifname="nord0", key=f"{DIR}/nord.key", dns="103.86.96.100", mtu=1420, v6=False)
+WARP = dict(ifname="warp0", key=f"{DIR}/warp.key", dns="1.1.1.1", mtu=1280, v6=True, reg=f"{DIR}/warp-reg.json")
+BACKENDS = {"nord": NORD, "warp": WARP}
+
+
+def die(msg):
+    sys.exit(f"exitvpn: {msg}")
+
+
+def log(msg):
+    print(f"exitvpn: {msg}", file=sys.stderr, flush=True)
+
+
+def run(*cmd, check=True, stdin=None):
+    r = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
+    if check and r.returncode:
+        die(f"{' '.join(cmd[:3])}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def nord_api(path, *extra):
+    return json.loads(run(*CURL, *extra, NORD_API + path))
+
+
+def write_private(path, data):
+    with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(data)
+    os.replace(path + ".tmp", path)
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"mode": "direct", "country": "NL"}
+
+
+def save(st):
+    write_private(STATE, json.dumps(st, indent=1))
+
+
+def countries():
+    return nord_api("/servers/countries")
+
+
+def find_country(name):
+    c = next((c for c in countries() if name.lower() in (c["code"].lower(), c["name"].lower())), None)
+    return c or die(f"unknown country {name!r}, see `exitvpn countries`")
+
+
+def server_info(s):
+    wg = next((t for t in s["technologies"] if t["identifier"] == "wireguard_udp"), {})
+    key = next((m["value"] for m in wg.get("metadata", []) if m["name"] == "public_key"), None)
+    loc = s["locations"][0]["country"]
+    return dict(hostname=s["hostname"], ip=s["station"], pubkey=key or die(f"{s['hostname']} has no NordLynx key"),
+                country=loc["code"], city=loc["city"]["name"])
+
+
+def nord_pick(country, city=None, exclude=None):
+    c = find_country(country)
+    where = f"filters[country_id]={c['id']}"
+    if city:
+        cid = next((x["id"] for x in c["cities"] if x["name"].lower() == city.lower()), None)
+        if not cid:
+            die(f"no city {city!r} in {c['name']}, try: {', '.join(x['name'] for x in c['cities'])}")
+        where = f"filters[country_city_id]={cid}"
+    servers = nord_api(f"/servers/recommendations?filters[servers_technologies][identifier]=wireguard_udp&{where}&limit=5")
+    servers = [s for s in servers if s["hostname"] != exclude] or servers
+    return server_info(servers[0]) if servers else die(f"no NordLynx servers in {c['name']} {city or ''}")
+
+
+def nord_server(hostname):
+    hostname = hostname if "." in hostname else hostname + ".nordvpn.com"
+    # the API ignores hostname filters, so search the server's country (uk123 -> GB)
+    code = hostname.split(".")[0].rstrip("0123456789").split("-")[0].upper()
+    c = find_country({"UK": "GB"}.get(code, code))
+    servers = nord_api(f"/servers?filters[country_id]={c['id']}&filters[servers_technologies][identifier]=wireguard_udp"
+                       "&limit=10000")
+    s = next((s for s in servers if s["hostname"] == hostname), None)
+    return server_info(s) if s else die(f"no NordLynx server {hostname}")
+
+
+def warp_peer():
+    if not os.path.exists(WARP["reg"]):
+        die("WARP is not registered, run `exitvpn warp-register`")
+    with open(WARP["reg"]) as f:
+        d = json.load(f)
+    cfg = d.get("result", d)["config"]
+    peer, addrs = cfg["peers"][0], cfg["interface"]["addresses"]
+    ip = peer["endpoint"]["v4"].rsplit(":", 1)[0]
+    port = peer["endpoint"].get("host", ":2408").rsplit(":", 1)[1]
+    return peer["public_key"], f"{ip}:{port}", [addrs["v4"] + "/32", addrs["v6"] + "/128"]
+
+
+def link_exists(ifname):
+    return os.path.exists(f"/sys/class/net/{ifname}")
+
+
+def wg_up(b, pubkey, endpoint, addrs, force):
+    i = b["ifname"]
+    if not force and link_exists(i) and run("wg", "show", i, "peers").strip() == pubkey:
+        return
+    log(f"connecting {i} to {endpoint}")
+    run("ip", "link", "del", i, check=False)
+    run("ip", "link", "add", i, "type", "wireguard")
+    run("wg", "set", i, "private-key", b["key"], "peer", pubkey, "endpoint", endpoint,
+        "allowed-ips", "0.0.0.0/0,::/0", "persistent-keepalive", "25")
+    for a in addrs:
+        run("ip", "addr", "add", a, "dev", i)
+    run("ip", "link", "set", i, "mtu", str(b["mtu"]), "up")
+    with open(f"/run/exitvpn.{i}.since", "w") as f:
+        f.write(str(int(time.time())))
+
+
+def nft(mode, b):
+    rules = ""
+    if mode != "direct":
+        allowed = f'"{TS}"' + (f', "{b["ifname"]}"' if b else "")
+        rules = ("table inet exitvpn {\n chain forward {\n  type filter hook forward priority -5; policy accept;\n"
+                 f'  iifname "{TS}" oifname != {{ {allowed} }} counter reject with icmpx type admin-prohibited\n }}\n')
+        if b:
+            i = b["ifname"]
+            rules += (" chain dns {\n  type nat hook output priority -100; policy accept;\n"
+                      f'  meta nfproto ipv4 oifname != {{ "lo", "{TS}", "{i}" }} meta l4proto {{ tcp, udp }} th dport 53'
+                      f' counter dnat ip to {b["dns"]}\n }}\n'
+                      " chain post {\n  type nat hook postrouting priority srcnat; policy accept;\n"
+                      f'  oifname "{i}" masquerade\n }}\n')
+        rules += "}\n"
+    cache = "/run/exitvpn.nft"
+    loaded = subprocess.run(["nft", "list", "table", "inet", "exitvpn"], capture_output=True).returncode == 0
+    if loaded == bool(rules) and os.path.exists(cache) and open(cache).read() == rules:
+        return
+    run("nft", "-f", "-", stdin="table inet exitvpn\ndelete table inet exitvpn\n" + rules)
+    with open(cache, "w") as f:
+        f.write(rules)
+
+
+def routes(mode, b):
+    want = mode != "direct"
+    for fam in ("-4", "-6"):
+        rule = run("ip", fam, "rule", "show", "pref", PREF).strip()
+        if rule != (f"{PREF}:\tfrom all iif {TS} lookup {TABLE}" if want else ""):
+            for _ in rule.splitlines():
+                run("ip", fam, "rule", "del", "pref", PREF, check=False)
+            if want:
+                run("ip", fam, "rule", "add", "pref", PREF, "iif", TS, "lookup", TABLE)
+        if not want:
+            run("ip", fam, "route", "flush", "table", TABLE, check=False)
+            continue
+        run("ip", fam, "route", "replace", "unreachable", "default", "metric", "4096", "table", TABLE)
+        if b and (fam == "-4" or b["v6"]):
+            run("ip", fam, "route", "replace", "default", "dev", b["ifname"], "metric", "100", "table", TABLE)
+        else:
+            run("ip", fam, "route", "del", "default", "metric", "100", "table", TABLE, check=False)
+    if b:
+        run("ip", "route", "replace", "blackhole", b["dns"] + "/32", "metric", "4096", "proto", PROTO)
+        run("ip", "route", "replace", b["dns"] + "/32", "dev", b["ifname"], "proto", PROTO)
+    for r in json.loads(run("ip", "-j", "route", "show", "proto", PROTO) or "[]"):
+        if not b or r["dst"] != b["dns"]:
+            run("ip", "route", "del", r.get("type", "unicast"), r["dst"], "metric", str(r.get("metric", 0)),
+                "proto", PROTO, check=False)
+
+
+def apply(st, force=False):
+    mode, b = st["mode"], BACKENDS.get(st["mode"])
+    if mode == "nord":
+        if not os.path.exists(NORD["key"]):
+            die("no NordLynx key, run `exitvpn nord-login`")
+        peer = st["nord"]["pubkey"], st["nord"]["ip"] + ":51820", ["10.5.0.2/32"]
+    elif mode == "warp":
+        peer = warp_peer()
+    nft(mode, b)
+    if b:
+        wg_up(b, *peer, force)
+    routes(mode, b)
+    for other in BACKENDS.values():
+        if other is not b and link_exists(other["ifname"]):
+            run("ip", "link", "del", other["ifname"])
+
+
+def handshake_age(ifname):
+    out = run("wg", "show", ifname, "latest-handshakes", check=False).split()
+    ts = int(out[1]) if len(out) > 1 else 0
+    return time.time() - ts if ts else None
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TiB"
+
+
+def cmd_status(st, a):
+    mode, b = st["mode"], BACKENDS.get(st["mode"])
+    print(f"mode:       {mode}")
+    if mode == "nord":
+        s = st["nord"]
+        print(f"server:     {s['hostname']} ({s['city']}, {s['country']})")
+    if b and not link_exists(b["ifname"]):
+        print(f"tunnel:     {b['ifname']} is down, exit clients are offline")
+    elif b:
+        age = handshake_age(b["ifname"])
+        rx, tx = (int(x) for x in run("wg", "show", b["ifname"], "transfer").split()[1:3])
+        print(f"tunnel:     {b['ifname']}, handshake {'never' if age is None else f'{age:.0f}s ago'}, "
+              f"rx {human(rx)}, tx {human(tx)}")
+    if mode == "direct":
+        print("killswitch: off")
+    else:
+        out = run("nft", "list", "chain", "inet", "exitvpn", "forward", check=False)
+        print(f"killswitch: on, {out.split('packets ')[1].split()[0] if 'packets ' in out else '?'} packets blocked")
+    if mode == "block":
+        return
+    via = ["--interface", b["ifname"]] if b else []
+    out = subprocess.run([*CURL, "-m", "8", *via, "https://www.cloudflare.com/cdn-cgi/trace"],
+                         capture_output=True, text=True).stdout
+    d = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    print(f"exit IP:    {d['ip']} ({d['loc']})" if d else "exit IP:    unreachable")
+
+
+def cmd_use(st, a):
+    if a.mode != "nord" and (a.country or a.city):
+        die("a country only applies to nord")
+    st["mode"] = a.mode
+    if a.mode == "nord" and (a.country or a.city or "nord" not in st):
+        if a.country:
+            st["country"], st["city"] = a.country, a.city
+        elif a.city:
+            st["city"] = a.city
+        st["nord"] = nord_pick(st.get("country", "NL"), st.get("city"))
+    apply(st, force=True)
+    save(st)
+    if a.mode == "direct":
+        log("direct mode: exit clients use the local uplink without a VPN")
+
+
+def cmd_country(st, a):
+    a.mode = "nord"
+    cmd_use(st, a)
+
+
+def cmd_server(st, a):
+    st.update(mode="nord", nord=nord_server(a.hostname), city=None)
+    st["country"] = st["nord"]["country"]
+    apply(st, force=True)
+    save(st)
+
+
+def cmd_restart(st, a):
+    if st["mode"] == "nord" and not a.same:
+        st["nord"] = nord_pick(st.get("country", "NL"), st.get("city"), exclude=st["nord"]["hostname"])
+    apply(st, force=True)
+    save(st)
+
+
+def cmd_countries(st, a):
+    for c in sorted(countries(), key=lambda c: c["name"]):
+        print(f"{c['code']}  {c['name']:<24} {c['serverCount']:>4}  {', '.join(x['name'] for x in c['cities'])}")
+
+
+def cmd_check(st, a):
+    b = BACKENDS.get(st["mode"])
+    if b:
+        i = b["ifname"]
+        age = handshake_age(i)
+        try:
+            since = int(open(f"/run/exitvpn.{i}.since").read())
+        except (OSError, ValueError):
+            since = 0
+        starting = age is None and link_exists(i) and time.time() - since < STALE
+        if not starting and (age is None or age > STALE):
+            log(f"{i} has no recent handshake, reconnecting")
+            a.same = False
+            return cmd_restart(st, a)
+    apply(st)
+
+
+def cmd_nord_login(st, a):
+    token = (sys.stdin.read() if a.token_file == "-" else open(a.token_file).read()).strip()
+    key = nord_api("/users/services/credentials", "-u", f"token:{token}").get("nordlynx_private_key")
+    write_private(NORD["key"], (key or die("no NordLynx key in the response, check the token")) + "\n")
+    log(f"NordLynx key saved to {NORD['key']}")
+
+
+def cmd_warp_register(st, a):
+    if not os.path.exists(WARP["key"]):
+        write_private(WARP["key"], run("wg", "genkey"))
+    pub = run("wg", "pubkey", stdin=open(WARP["key"]).read()).strip()
+    body = json.dumps(dict(key=pub, install_id="", fcm_token="", model="PC", serial_number="", locale="en_US",
+                           tos=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())))
+    out = run(*CURL, "-X", "POST", "https://api.cloudflareclient.com/v0a2158/reg", "-H", "User-Agent: okhttp/3.12.1",
+              "-H", "CF-Client-Version: a-6.10-2158", "-H", "Content-Type: application/json", "-d", body)
+    write_private(WARP["reg"], out)
+    log(f"WARP registered, endpoint {warp_peer()[1]}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="exitvpn", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", metavar="command")
+    sub.add_parser("status", help="show mode, server, tunnel and exit IP (default)")
+    c = sub.add_parser("use", help="switch mode: nord [COUNTRY] | warp | block | direct")
+    c.add_argument("mode", choices=["nord", "warp", "block", "direct"])
+    c.add_argument("country", nargs="?")
+    c.add_argument("--city")
+    c = sub.add_parser("country", help="use NordVPN in a country, e.g. `country de --city berlin`")
+    c.add_argument("country")
+    c.add_argument("--city")
+    c = sub.add_parser("server", help="use a specific NordVPN server, e.g. nl1304")
+    c.add_argument("hostname")
+    c = sub.add_parser("restart", help="reconnect; nord picks a fresh server unless --same")
+    c.add_argument("--same", action="store_true")
+    sub.add_parser("countries", help="list NordVPN countries and cities")
+    c = sub.add_parser("nord-login", help="fetch your NordLynx key with a NordVPN access token")
+    c.add_argument("token_file", nargs="?", default="/root/nord-token", help="token file, or - for stdin")
+    sub.add_parser("warp-register", help="register a free WARP device")
+    sub.add_parser("apply", help="re-apply the saved state (boot)")
+    sub.add_parser("check", help="reconnect a stale tunnel (timer)")
+    a = p.parse_args()
+    if os.geteuid():
+        os.execvp("sudo", ["sudo", os.path.realpath(sys.argv[0]), *sys.argv[1:]])
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    cmd = a.cmd or "status"
+    lock = open("/run/exitvpn.lock", "w")
+    if cmd not in ("status", "countries"):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    handlers = {"status": cmd_status, "use": cmd_use, "country": cmd_country, "server": cmd_server,
+                "restart": cmd_restart, "countries": cmd_countries, "nord-login": cmd_nord_login,
+                "warp-register": cmd_warp_register, "apply": lambda st, a: apply(st), "check": cmd_check}
+    handlers[cmd](load(), a)
+
+
+if __name__ == "__main__":
+    main()

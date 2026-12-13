@@ -1,0 +1,7 @@
+[Unit]
+Description=exitvpn health check (reconnect stale tunnel)
+After=exitvpn.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/exitvpn check
