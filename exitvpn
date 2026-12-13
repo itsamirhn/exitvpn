@@ -7,7 +7,7 @@ modes:
   block   exit clients get no internet
   direct  plain exit node, no VPN
 """
-import argparse, fcntl, json, os, subprocess, sys, time
+import argparse, fcntl, getpass, json, os, shlex, subprocess, sys, time
 
 DIR = "/etc/exitvpn"
 STATE = f"{DIR}/state.json"
@@ -36,8 +36,9 @@ def run(*cmd, check=True, stdin=None):
     return r.stdout
 
 
-def nord_api(path, *extra):
-    return json.loads(run(*CURL, *extra, NORD_API + path))
+def nord_api(path, *extra, error=None):
+    r = subprocess.run([*CURL, *extra, NORD_API + path], capture_output=True, text=True)
+    return json.loads(r.stdout) if r.returncode == 0 else die(error or f"NordVPN API: {r.stderr.strip()}")
 
 
 def write_private(path, data):
@@ -62,9 +63,28 @@ def countries():
     return nord_api("/servers/countries")
 
 
-def find_country(name):
-    c = next((c for c in countries() if name.lower() in (c["code"].lower(), c["name"].lower())), None)
-    return c or die(f"unknown country {name!r}, see `exitvpn countries`")
+def match(items, query, keys):
+    q = query.lower()
+    exact = [x for x in items if q in (x[k].lower() for k in keys)]
+    words = lambda s: s.lower().replace("-", " ").split()
+    return exact or [x for x in items if any(w.startswith(q) for k in keys for w in words(x[k]))]
+
+
+def find_country(query):
+    found = match(countries(), query, ("code", "name"))
+    if len(found) != 1:
+        die(f"{query!r} matches {', '.join(c['name'] for c in found)}" if found else
+            f"unknown country {query!r}, see `exitvpn countries`")
+    return found[0]
+
+
+def find_city(country, query):
+    found = match(country["cities"], query.replace(" ", "-"), ("name", "dns_name")) or \
+        match(country["cities"], query, ("name",))
+    if len(found) != 1:
+        die(f"{query!r} matches {', '.join(x['name'] for x in found)}" if found else
+            f"no city {query!r} in {country['name']}, see `exitvpn countries {country['code']}`")
+    return found[0]
 
 
 def server_info(s):
@@ -79,10 +99,7 @@ def nord_pick(country, city=None, exclude=None):
     c = find_country(country)
     where = f"filters[country_id]={c['id']}"
     if city:
-        cid = next((x["id"] for x in c["cities"] if x["name"].lower() == city.lower()), None)
-        if not cid:
-            die(f"no city {city!r} in {c['name']}, try: {', '.join(x['name'] for x in c['cities'])}")
-        where = f"filters[country_city_id]={cid}"
+        where = f"filters[country_city_id]={find_city(c, city)['id']}"
     servers = nord_api(f"/servers/recommendations?filters[servers_technologies][identifier]=wireguard_udp&{where}&limit=5")
     servers = [s for s in servers if s["hostname"] != exclude] or servers
     return server_info(servers[0]) if servers else die(f"no NordLynx servers in {c['name']} {city or ''}")
@@ -274,8 +291,20 @@ def cmd_restart(st, a):
 
 
 def cmd_countries(st, a):
-    for c in sorted(countries(), key=lambda c: c["name"]):
-        print(f"{c['code']}  {c['name']:<24} {c['serverCount']:>4}  {', '.join(x['name'] for x in c['cities'])}")
+    found = match(countries(), a.query, ("code", "name")) if a.query else countries()
+    if not found:
+        die(f"no country matches {a.query!r}")
+    if len(found) == 1 and a.query:
+        c = found[0]
+        print(f"{c['name']} ({c['code']}), {c['serverCount']} servers\n")
+        for x in sorted(c["cities"], key=lambda x: x["name"]):
+            print(f"  {x['name']:<22} {x['serverCount']:>4}")
+        city = f" --city {shlex.quote(max(c['cities'], key=lambda x: x['serverCount'])['name'].lower())}" if len(c["cities"]) > 1 else ""
+        print(f"\nuse: exitvpn country {c['code'].lower()}{city}")
+        return
+    print(f"CODE  {'COUNTRY':<26}SERVERS  CITIES")
+    for c in sorted(found, key=lambda c: c["name"]):
+        print(f"{c['code']:<4}  {c['name']:<26}{c['serverCount']:>7}  {len(c['cities']):>6}")
 
 
 def cmd_check(st, a):
@@ -296,8 +325,18 @@ def cmd_check(st, a):
 
 
 def cmd_nord_login(st, a):
-    token = (sys.stdin.read() if a.token_file == "-" else open(a.token_file).read()).strip()
-    key = nord_api("/users/services/credentials", "-u", f"token:{token}").get("nordlynx_private_key")
+    if a.token_file and a.token_file != "-":
+        token = open(a.token_file).read()
+    elif a.token_file or not sys.stdin.isatty():
+        token = sys.stdin.read()
+    else:
+        try:
+            token = getpass.getpass("NordVPN access token: ")
+        except (EOFError, KeyboardInterrupt):
+            die("cancelled")
+    token = token.strip() or die("empty token")
+    key = nord_api("/users/services/credentials", "-u", f"token:{token}",
+                   error="NordVPN rejected the token").get("nordlynx_private_key")
     write_private(NORD["key"], (key or die("no NordLynx key in the response, check the token")) + "\n")
     log(f"NordLynx key saved to {NORD['key']}")
 
@@ -329,9 +368,10 @@ def main():
     c.add_argument("hostname")
     c = sub.add_parser("restart", help="reconnect; nord picks a fresh server unless --same")
     c.add_argument("--same", action="store_true")
-    sub.add_parser("countries", help="list NordVPN countries and cities")
+    c = sub.add_parser("countries", help="list NordVPN countries, or the cities of one, e.g. `countries us`")
+    c.add_argument("query", nargs="?", help="country code or (part of a) name")
     c = sub.add_parser("nord-login", help="fetch your NordLynx key with a NordVPN access token")
-    c.add_argument("token_file", nargs="?", default="/root/nord-token", help="token file, or - for stdin")
+    c.add_argument("token_file", nargs="?", help="read the token from a file, or - for stdin (default: prompt)")
     sub.add_parser("warp-register", help="register a free WARP device")
     sub.add_parser("apply", help="re-apply the saved state (boot)")
     sub.add_parser("check", help="reconnect a stale tunnel (timer)")

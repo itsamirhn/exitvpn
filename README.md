@@ -37,8 +37,7 @@ NordVPN: create an access token at [my.nordaccount.com](https://my.nordaccount.c
 (NordVPN, then *Set up NordVPN manually*), then:
 
 ```sh
-sudo install -m600 /dev/stdin /root/nord-token   # paste the token, press Ctrl-D
-exitvpn nord-login
+exitvpn nord-login      # paste the token when asked
 exitvpn use nord NL
 ```
 
@@ -69,8 +68,12 @@ exitvpn use direct                 # plain exit node, no VPN
 exitvpn country de --city berlin   # NordVPN in a country / city
 exitvpn server nl1304              # a specific NordVPN server
 exitvpn restart [--same]           # reconnect (nord: fresh server unless --same)
-exitvpn countries                  # NordVPN countries and cities
+exitvpn countries                  # all NordVPN countries with codes
+exitvpn countries us               # cities in a country
+exitvpn countries united           # search by name
 ```
+
+Countries take a code or a name (`de`, `germany`, `ger`), cities a name (`--city "new york"`).
 
 ## How it works
 
@@ -98,3 +101,7 @@ exitvpn use direct
 sudo systemctl disable --now exitvpn.service exitvpn-check.timer
 sudo rm -r /usr/local/bin/exitvpn /etc/systemd/system/exitvpn* /etc/sysctl.d/99-exitvpn.conf /etc/exitvpn
 ```
+
+## License
+
+[MIT](LICENSE)
