@@ -6,8 +6,11 @@ modes:
   warp    exit traffic goes through Cloudflare WARP (IPv4 and IPv6)
   block   exit clients get no internet
   direct  plain exit node, no VPN
+
+adblock (AdGuard Home) filters the DNS of the box and its exit clients in every mode.
 """
-import argparse, fcntl, getpass, json, os, shlex, subprocess, sys, time
+import argparse, base64, fcntl, getpass, hashlib, json, os, pwd, secrets, shlex, socket, subprocess, sys, tarfile
+import tempfile, time, urllib.request
 
 DIR = "/etc/exitvpn"
 STATE = f"{DIR}/state.json"
@@ -20,6 +23,11 @@ CURL = ["curl", "-gfsS", "-m", "20", "--doh-url", "https://9.9.9.9/dns-query"]
 NORD = dict(ifname="nord0", key=f"{DIR}/nord.key", dns="103.86.96.100", mtu=1420, v6=False)
 WARP = dict(ifname="warp0", key=f"{DIR}/warp.key", dns="1.1.1.1", mtu=1280, v6=True, reg=f"{DIR}/warp-reg.json")
 BACKENDS = {"nord": NORD, "warp": WARP}
+AGH = dict(bin="/usr/local/lib/exitvpn/AdGuardHome", dir="/var/lib/exitvpn-adblock", user="exitvpn-dns",
+           unit="exitvpn-adblock.service", auth=f"{DIR}/adblock.json", port=3000,
+           release="https://github.com/AdguardTeam/AdGuardHome/releases/latest/download")
+DOH = "https://dns.quad9.net/dns-query"
+DAY_MS = 86400000
 
 
 def die(msg):
@@ -149,20 +157,32 @@ def wg_up(b, pubkey, endpoint, addrs, force):
         f.write(str(int(time.time())))
 
 
-def nft(mode, b):
-    rules = ""
+def chain(name, hook, *rules):
+    return f" chain {name} {{\n  type {hook}; policy accept;\n" + "".join(f"  {r}\n" for r in rules) + " }\n"
+
+
+def nft(mode, b, adblock):
+    dns = "meta l4proto { tcp, udp } th dport 53"
+    chains = []
     if mode != "direct":
         allowed = f'"{TS}"' + (f', "{b["ifname"]}"' if b else "")
-        rules = ("table inet exitvpn {\n chain forward {\n  type filter hook forward priority -5; policy accept;\n"
-                 f'  iifname "{TS}" oifname != {{ {allowed} }} counter reject with icmpx type admin-prohibited\n }}\n')
-        if b:
-            i = b["ifname"]
-            rules += (" chain dns {\n  type nat hook output priority -100; policy accept;\n"
-                      f'  meta nfproto ipv4 oifname != {{ "lo", "{TS}", "{i}" }} meta l4proto {{ tcp, udp }} th dport 53'
-                      f' counter dnat ip to {b["dns"]}\n }}\n'
-                      " chain post {\n  type nat hook postrouting priority srcnat; policy accept;\n"
-                      f'  oifname "{i}" masquerade\n }}\n')
-        rules += "}\n"
+        chains.append(chain("forward", "filter hook forward priority -5",
+                            f'iifname "{TS}" oifname != {{ {allowed} }} counter reject with icmpx type admin-prohibited'))
+    if adblock:
+        chains += [chain("dns", "nat hook output priority -100", f'meta skuid "{AGH["user"]}" accept',
+                         f'oifname != {{ "lo", "{TS}" }} {dns} counter redirect to :53'),
+                   chain("dns-in", "nat hook prerouting priority -100", f'iifname "{TS}" {dns} redirect to :53'),
+                   # tailscale drops 100.64/10 sources off tailscale0, and some LANs (CGNAT) live there
+                   chain("dns-lo", "nat hook postrouting priority srcnat",
+                         f'oifname "lo" ip daddr 127.0.0.1 {dns} snat ip to 127.0.0.1'),
+                   chain("guard", "filter hook input priority -5",
+                         f'iifname != {{ "lo", "{TS}" }} meta l4proto {{ tcp, udp }} th dport {{ 53, {AGH["port"]} }} drop')]
+    elif b:
+        chains.append(chain("dns", "nat hook output priority -100",
+                            f'meta nfproto ipv4 oifname != {{ "lo", "{TS}", "{b["ifname"]}" }} {dns} counter dnat ip to {b["dns"]}'))
+    if b:
+        chains.append(chain("post", "nat hook postrouting priority srcnat", f'oifname "{b["ifname"]}" masquerade'))
+    rules = "table inet exitvpn {\n" + "".join(chains) + "}\n" if chains else ""
     cache = "/run/exitvpn.nft"
     loaded = subprocess.run(["nft", "list", "table", "inet", "exitvpn"], capture_output=True).returncode == 0
     if loaded == bool(rules) and os.path.exists(cache) and open(cache).read() == rules:
@@ -198,21 +218,114 @@ def routes(mode, b):
                 "proto", PROTO, check=False)
 
 
+def adblock_install():
+    arch = {"aarch64": "arm64", "x86_64": "amd64", "armv7l": "armv7"}.get(os.uname().machine) or \
+        die(f"no AdGuard Home build for {os.uname().machine}")
+    name = f"AdGuardHome_linux_{arch}.tar.gz"
+    log(f"downloading {name}")
+    os.makedirs(os.path.dirname(AGH["bin"]), exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(AGH["bin"])) as tmp:
+        run(*CURL, "-m", "300", "-L", "-o", f"{tmp}/{name}", f"{AGH['release']}/{name}")
+        sums = {f.removeprefix("./"): h for h, f in (l.split() for l in run(*CURL, "-L", f"{AGH['release']}/checksums.txt")
+                                                      .splitlines() if l)}
+        with open(f"{tmp}/{name}", "rb") as f:
+            if hashlib.sha256(f.read()).hexdigest() != sums.get(name):
+                die(f"{name} does not match its published checksum")
+        with tarfile.open(f"{tmp}/{name}") as t:
+            m = next(m for m in t.getmembers() if m.name.endswith("AdGuardHome/AdGuardHome"))
+            m.name = "AdGuardHome"
+            t.extract(m, tmp, filter="data")
+        os.chmod(f"{tmp}/AdGuardHome", 0o755)
+        os.replace(f"{tmp}/AdGuardHome", AGH["bin"])
+    try:
+        pwd.getpwnam(AGH["user"])
+    except KeyError:
+        run("useradd", "--system", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin",
+            AGH["user"])
+
+
+def agh(path, body=None, method=None, auth=True):
+    req = urllib.request.Request(f"http://127.0.0.1:{AGH['port']}/control{path}", method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Content-Type": "application/json"})
+    if auth:
+        with open(AGH["auth"]) as f:
+            a = json.load(f)
+        req.add_header("Authorization", "Basic " + base64.b64encode(f"{a['user']}:{a['password']}".encode()).decode())
+    with urllib.request.urlopen(req, timeout=5) as r:
+        out = r.read()
+    return json.loads(out) if out.strip().startswith(b"{") else None
+
+
+def agh_wait(secs=30):
+    for _ in range(secs * 2):
+        try:
+            socket.create_connection(("127.0.0.1", AGH["port"]), timeout=1).close()
+            return True
+        except OSError:
+            time.sleep(0.5)
+    return False
+
+
+def adblock_setup():
+    if os.path.exists(f"{AGH['dir']}/AdGuardHome.yaml"):
+        return
+    agh_wait() or die(f"AdGuard Home did not start, see `journalctl -u {AGH['unit']}`")
+    a = dict(user="admin", password=secrets.token_urlsafe(18))
+    write_private(AGH["auth"], json.dumps(a))
+    agh("/install/configure", dict(web=dict(ip="0.0.0.0", port=AGH["port"]), dns=dict(ip="0.0.0.0", port=53),
+                                   username=a["user"], password=a["password"]), auth=False)
+    agh_wait() or die("AdGuard Home did not come back after setup")
+    agh("/querylog/config/update", dict(enabled=True, interval=DAY_MS, anonymize_client_ip=False, ignored=[],
+                                        ignored_enabled=False), method="PUT")
+    agh("/stats/config/update", dict(enabled=True, interval=DAY_MS, ignored=[], ignored_enabled=False), method="PUT")
+    log(f"AdGuard Home is set up, log in as {a['user']} with the password from `exitvpn adblock`")
+
+
+def adblock_up(mode, b):
+    if not os.path.exists(AGH["bin"]):
+        return log("adblock is on but AdGuard Home is missing, run `exitvpn adblock on`")
+    if run("systemctl", "is-active", AGH["unit"], check=False).strip() != "active":
+        run("systemctl", "enable", "--now", "--no-block", AGH["unit"])
+    if not os.path.exists(f"{AGH['dir']}/AdGuardHome.yaml"):
+        return
+    want = [b["dns"]] if b else [DOH]
+    try:
+        if agh("/dns_info")["upstream_dns"] != want:
+            agh("/dns_config", dict(upstream_dns=want))
+    except OSError as e:
+        log(f"AdGuard Home is not answering yet ({e}), the next check will retry")
+
+
+def adblock_down():
+    if run("systemctl", "is-enabled", AGH["unit"], check=False).strip() == "enabled":
+        run("systemctl", "disable", "--now", AGH["unit"])
+
+
+def adblock_stats():
+    try:
+        s = agh("/stats")
+        return s["num_dns_queries"], s["num_blocked_filtering"]
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
 def apply(st, force=False):
-    mode, b = st["mode"], BACKENDS.get(st["mode"])
+    mode, b, ab = st["mode"], BACKENDS.get(st["mode"]), st.get("adblock", False)
     if mode == "nord":
         if not os.path.exists(NORD["key"]):
             die("no NordLynx key, run `exitvpn nord-login`")
         peer = st["nord"]["pubkey"], st["nord"]["ip"] + ":51820", ["10.5.0.2/32"]
     elif mode == "warp":
         peer = warp_peer()
-    nft(mode, b)
+    nft(mode, b, ab)
     if b:
         wg_up(b, *peer, force)
     routes(mode, b)
     for other in BACKENDS.values():
         if other is not b and link_exists(other["ifname"]):
             run("ip", "link", "del", other["ifname"])
+    adblock_up(mode, b) if ab else adblock_down()
     write_metrics(st)
 
 
@@ -232,9 +345,14 @@ def write_metrics(st):
          ("exitvpn_tunnel_up", "gauge", "Tunnel interface exists", [("", int(up))]),
          ("exitvpn_killswitch_blocked_packets_total", "counter", "Exit packets rejected by the kill switch",
           [("", nft_packets("forward"))]),
-         ("exitvpn_dns_redirected_packets_total", "counter", "DNS packets sent through the tunnel",
-          [("", nft_packets("dns"))]),
-         ("exitvpn_reconnects_total", "counter", "Reconnects by the health check", [("", st.get("reconnects", 0))])]
+         ("exitvpn_dns_redirected_packets_total", "counter",
+          "DNS packets redirected to the ad blocker, or else to the tunnel's resolver", [("", nft_packets("dns"))]),
+         ("exitvpn_reconnects_total", "counter", "Reconnects by the health check", [("", st.get("reconnects", 0))]),
+         ("exitvpn_adblock_enabled", "gauge", "Ad blocking is on", [("", int(st.get("adblock", False)))])]
+    s = adblock_stats() if st.get("adblock") else None
+    if s:
+        m += [("exitvpn_adblock_queries", "gauge", "DNS queries in the last 24 hours", [("", s[0])]),
+              ("exitvpn_adblock_blocked", "gauge", "DNS queries blocked in the last 24 hours", [("", s[1])])]
     if age is not None:
         m.append(("exitvpn_handshake_age_seconds", "gauge", "Seconds since the last handshake", [("", round(age))]))
     if mode == "nord":
@@ -280,6 +398,7 @@ def cmd_status(st, a):
         print("killswitch: off")
     else:
         print(f"killswitch: on, {nft_packets('forward')} packets blocked")
+    print_adblock(st)
     if mode == "block":
         return
     via = ["--interface", b["ifname"]] if b else []
@@ -287,6 +406,38 @@ def cmd_status(st, a):
                          capture_output=True, text=True).stdout
     d = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     print(f"exit IP:    {d['ip']} ({d['loc']})" if d else "exit IP:    unreachable")
+
+
+def adblock_url():
+    ip = run("tailscale", "ip", "-4", check=False).split()
+    return f"http://{ip[0] if ip else '<tailscale-ip>'}:{AGH['port']}"
+
+
+def print_adblock(st):
+    if not st.get("adblock"):
+        return print("adblock:    off")
+    s = adblock_stats()
+    print(f"adblock:    on, {s[1]} of {s[0]} queries blocked in 24h" if s else "adblock:    on, AdGuard Home is not answering")
+
+
+def cmd_adblock(st, a):
+    if a.state == "on":
+        if not os.path.exists(AGH["bin"]):
+            adblock_install()
+        st["adblock"] = True
+        apply(st)
+        adblock_setup()
+        adblock_up(st["mode"], BACKENDS.get(st["mode"]))
+        save(st)
+    elif a.state == "off":
+        st["adblock"] = False
+        apply(st)
+        save(st)
+    print_adblock(st)
+    if st.get("adblock") and os.path.exists(AGH["auth"]):
+        with open(AGH["auth"]) as f:
+            auth = json.load(f)
+        print(f"dashboard:  {adblock_url()}  (user {auth['user']}, password {auth['password']})")
 
 
 def cmd_use(st, a):
@@ -408,6 +559,8 @@ def main():
     c = sub.add_parser("nord-login", help="fetch your NordLynx key with a NordVPN access token")
     c.add_argument("token_file", nargs="?", help="read the token from a file, or - for stdin (default: prompt)")
     sub.add_parser("warp-register", help="register a free WARP device")
+    c = sub.add_parser("adblock", help="block ads and trackers with AdGuard Home: on | off (default: show)")
+    c.add_argument("state", nargs="?", choices=["on", "off"])
     sub.add_parser("apply", help="re-apply the saved state (boot)")
     sub.add_parser("check", help="reconnect a stale tunnel (timer)")
     a = p.parse_args()
@@ -420,7 +573,8 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
     handlers = {"status": cmd_status, "use": cmd_use, "country": cmd_country, "server": cmd_server,
                 "restart": cmd_restart, "countries": cmd_countries, "nord-login": cmd_nord_login,
-                "warp-register": cmd_warp_register, "apply": lambda st, a: apply(st), "check": cmd_check}
+                "warp-register": cmd_warp_register, "adblock": cmd_adblock, "apply": lambda st, a: apply(st),
+                "check": cmd_check}
     handlers[cmd](load(), a)
 
 

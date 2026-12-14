@@ -18,4 +18,5 @@ printf 'net.ipv4.ip_forward = 1\nnet.ipv6.conf.all.forwarding = 1\n' > /etc/sysc
 sysctl -q -p /etc/sysctl.d/99-exitvpn.conf
 systemctl daemon-reload
 systemctl enable --now exitvpn.service exitvpn-check.timer
+[ "${ADBLOCK:-1}" = 0 ] || /usr/local/bin/exitvpn adblock on
 echo "exitvpn installed, run: exitvpn status"

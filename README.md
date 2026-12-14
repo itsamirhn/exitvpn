@@ -1,7 +1,7 @@
 # exitvpn
 
 Turn a Linux box (e.g. a Raspberry Pi) into a Tailscale exit node whose traffic goes out through **NordVPN** or
-**Cloudflare WARP**, with a kill switch. Switch VPN, country or server with one command.
+**Cloudflare WARP**, with a kill switch and a built-in ad blocker. Switch VPN, country or server with one command.
 
 ```
 phone / laptop ──tailscale──► Pi ──nord0 / warp0──► NordVPN / WARP ──► internet
@@ -29,7 +29,8 @@ git clone https://github.com/itsamirhn/exitvpn && cd exitvpn
 ./install.sh
 ```
 
-It starts in `direct` mode, which is a plain exit node. Nothing changes until you pick a VPN.
+It starts in `direct` mode, which is a plain exit node, with ad blocking on (see [Ad blocking](#ad-blocking); use
+`ADBLOCK=0 ./install.sh` to skip it).
 
 **3. Pick a VPN**
 
@@ -71,9 +72,26 @@ exitvpn restart [--same]           # reconnect (nord: fresh server unless --same
 exitvpn countries                  # all NordVPN countries with codes
 exitvpn countries us               # cities in a country
 exitvpn countries united           # search by name
+exitvpn adblock [on|off]           # ad blocking; no argument shows stats and the dashboard login
 ```
 
 Countries take a code or a name (`de`, `germany`, `ger`), cities a name (`--city "new york"`).
+
+## Ad blocking
+
+exitvpn runs [AdGuard Home](https://github.com/AdguardTeam/AdGuardHome) and sends all DNS through it: the box's own,
+and that of exit clients. Ad, tracker and telemetry domains resolve to `0.0.0.0`; everything else goes to the VPN's
+resolver through the tunnel (Quad9 over HTTPS in `direct` mode). It works in every mode, including `direct`.
+
+Exit clients are covered automatically. To filter devices that are not using the exit node too, set the box's
+Tailscale IP as a global nameserver in the [DNS settings](https://login.tailscale.com/admin/dns) (and add a public one
+after it if the box being down should not take your DNS with it).
+
+The dashboard is at `http://<box-tailscale-ip>:3000`; `exitvpn adblock` prints the address and login. DNS and the
+dashboard only answer over Tailscale.
+
+DNS blocking can't remove YouTube ads (they come from the same servers as the videos), and devices or browsers with
+their own encrypted DNS (Android *Private DNS*, Chrome *Secure DNS*) bypass it.
 
 ## How it works
 
@@ -81,7 +99,8 @@ Countries take a code or a name (`de`, `germany`, `ger`), cities a name (`--city
   or DNS.
 - Traffic arriving from `tailscale0` is routed into the tunnel. A firewall rule rejects it on any other interface,
   so if the tunnel drops, exit clients go offline instead of leaking.
-- The box's DNS is sent to the VPN's resolver through the tunnel, since that is where exit clients' lookups go.
+- The box's DNS is sent to the VPN's resolver through the tunnel, since that is where exit clients' lookups go. With
+  ad blocking on, it passes through AdGuard Home first.
 - A timer checks the tunnel every minute and reconnects (to a fresh NordVPN server) if it goes stale. Rules are
   restored at boot before Tailscale starts.
 - State and keys live in `/etc/exitvpn`, readable only by root.
@@ -91,7 +110,8 @@ Countries take a code or a name (`de`, `germany`, `ger`), cities a name (`--city
 - NordVPN has no IPv6, so IPv6 from exit clients is blocked in `nord` mode. WARP carries both.
 - While a VPN mode is on, the box's own DNS depends on the tunnel too.
 - WARP registration uses the same unofficial API as the consumer app and could change.
-- Needs Linux with nftables, iproute2, Python 3, curl 7.62+ and wireguard-tools. `install.sh` pulls the missing ones
+- Ad blocking needs port 53 free (no `systemd-resolved` stub or other DNS server listening on it).
+- Needs Linux with nftables, iproute2, Python 3.12+, curl 7.62+ and wireguard-tools. `install.sh` pulls the missing ones
   on Debian / Raspberry Pi OS.
 
 ## Monitoring
@@ -106,8 +126,10 @@ there every minute:
 | `exitvpn_handshake_age_seconds` | seconds since the last WireGuard handshake |
 | `exitvpn_server_info{hostname,country,city}` | current NordVPN server |
 | `exitvpn_killswitch_blocked_packets_total` | exit packets the kill switch rejected |
-| `exitvpn_dns_redirected_packets_total` | DNS packets sent through the tunnel |
+| `exitvpn_dns_redirected_packets_total` | DNS packets redirected to the ad blocker or the tunnel's resolver |
 | `exitvpn_reconnects_total` | reconnects by the health check |
+| `exitvpn_adblock_enabled` | ad blocking is on |
+| `exitvpn_adblock_queries`, `exitvpn_adblock_blocked` | DNS queries and blocked queries in the last 24 hours |
 
 To ship them to Grafana Cloud (free tier is plenty) with [Alloy](https://grafana.com/docs/alloy/latest/set-up/install/linux/):
 
@@ -123,9 +145,11 @@ Then import `grafana/exitvpn.json` in Grafana (Dashboards, New, Import).
 ## Uninstall
 
 ```sh
-exitvpn use direct
+exitvpn adblock off && exitvpn use direct
 sudo systemctl disable --now exitvpn.service exitvpn-check.timer
-sudo rm -r /usr/local/bin/exitvpn /etc/systemd/system/exitvpn* /etc/sysctl.d/99-exitvpn.conf /etc/exitvpn
+sudo rm -r /usr/local/bin/exitvpn /usr/local/lib/exitvpn /var/lib/exitvpn-adblock /etc/systemd/system/exitvpn* \
+  /etc/sysctl.d/99-exitvpn.conf /etc/exitvpn
+sudo userdel exitvpn-dns
 ```
 
 ## License
