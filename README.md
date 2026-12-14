@@ -81,7 +81,8 @@ Countries take a code or a name (`de`, `germany`, `ger`), cities a name (`--city
 
 exitvpn runs [AdGuard Home](https://github.com/AdguardTeam/AdGuardHome) and sends all DNS through it: the box's own,
 and that of exit clients. Ad, tracker and telemetry domains resolve to `0.0.0.0`; everything else goes to the VPN's
-resolver through the tunnel (Quad9 over HTTPS in `direct` mode). It works in every mode, including `direct`.
+resolver through the tunnel (Quad9 over HTTPS in `direct` mode). It works in every mode, including `direct`. If
+AdGuard Home stops, DNS bypasses it until it is back.
 
 Exit clients are covered automatically. To filter devices that are not using the exit node too, set the box's
 Tailscale IP as a global nameserver in the [DNS settings](https://login.tailscale.com/admin/dns) (and add a public one
@@ -99,10 +100,10 @@ their own encrypted DNS (Android *Private DNS*, Chrome *Secure DNS*) bypass it.
   or DNS.
 - Traffic arriving from `tailscale0` is routed into the tunnel. A firewall rule rejects it on any other interface,
   so if the tunnel drops, exit clients go offline instead of leaking.
-- The box's DNS is sent to the VPN's resolver through the tunnel, since that is where exit clients' lookups go. With
-  ad blocking on, it passes through AdGuard Home first.
-- A timer checks the tunnel every minute and reconnects (to a fresh NordVPN server) if it goes stale. Rules are
-  restored at boot before Tailscale starts.
+- Exit clients resolve names through the box, so in VPN modes the box's DNS goes to the VPN's resolver through the
+  tunnel. With ad blocking on, it passes through AdGuard Home first.
+- A timer checks the tunnel every minute and reconnects (to a fresh NordVPN server) after 3 minutes without a
+  handshake. Rules are restored at boot before Tailscale starts.
 - State and keys live in `/etc/exitvpn`, readable only by root.
 
 ## Notes
@@ -145,12 +146,14 @@ Then import `grafana/exitvpn.json` in Grafana (Dashboards, New, Import).
 ## Uninstall
 
 ```sh
-exitvpn adblock off && exitvpn use direct
+exitvpn use direct && exitvpn adblock off
 sudo systemctl disable --now exitvpn.service exitvpn-check.timer
-sudo rm -r /usr/local/bin/exitvpn /usr/local/lib/exitvpn /var/lib/exitvpn-adblock /etc/systemd/system/exitvpn* \
-  /etc/sysctl.d/99-exitvpn.conf /etc/exitvpn
-sudo userdel exitvpn-dns
+sudo rm -rf /usr/local/bin/exitvpn /usr/local/lib/exitvpn /var/lib/exitvpn-adblock /etc/systemd/system/exitvpn* \
+  /etc/exitvpn /var/lib/prometheus/node-exporter/exitvpn.prom
+sudo userdel exitvpn-dns; sudo systemctl daemon-reload
 ```
+
+IP forwarding (`/etc/sysctl.d/99-exitvpn.conf`) stays on, since a Tailscale exit node needs it.
 
 ## License
 

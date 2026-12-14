@@ -10,28 +10,33 @@ modes:
 adblock (AdGuard Home) filters the DNS of the box and its exit clients in every mode.
 """
 import argparse, base64, fcntl, getpass, hashlib, json, os, pwd, secrets, shlex, socket, subprocess, sys, tarfile
-import tempfile, time, urllib.request
+import tempfile, time, urllib.error, urllib.request
 
 DIR = "/etc/exitvpn"
 STATE = f"{DIR}/state.json"
 TS = "tailscale0"
 TABLE, PREF, PROTO = "200", "5300", "77"
 STALE = 180
+MODES = ("nord", "warp", "block", "direct")
 METRICS = "/var/lib/prometheus/node-exporter/exitvpn.prom"
 NORD_API = "https://api.nordvpn.com/v1"
 CURL = ["curl", "-gfsS", "-m", "20", "--doh-url", "https://9.9.9.9/dns-query"]
 NORD = dict(ifname="nord0", key=f"{DIR}/nord.key", dns="103.86.96.100", mtu=1420, v6=False)
 WARP = dict(ifname="warp0", key=f"{DIR}/warp.key", dns="1.1.1.1", mtu=1280, v6=True, reg=f"{DIR}/warp-reg.json")
 BACKENDS = {"nord": NORD, "warp": WARP}
-AGH = dict(bin="/usr/local/lib/exitvpn/AdGuardHome", dir="/var/lib/exitvpn-adblock", user="exitvpn-dns",
-           unit="exitvpn-adblock.service", auth=f"{DIR}/adblock.json", port=3000,
+AGH = dict(bin="/usr/local/lib/exitvpn/AdGuardHome", conf="/var/lib/exitvpn-adblock/AdGuardHome.yaml",
+           user="exitvpn-dns", unit="exitvpn-adblock.service", auth=f"{DIR}/adblock.json", port=3000,
            release="https://github.com/AdguardTeam/AdGuardHome/releases/latest/download")
 DOH = "https://dns.quad9.net/dns-query"
 DAY_MS = 86400000
 
 
+class Fail(Exception):
+    pass
+
+
 def die(msg):
-    sys.exit(f"exitvpn: {msg}")
+    raise Fail(msg)
 
 
 def log(msg):
@@ -45,27 +50,32 @@ def run(*cmd, check=True, stdin=None):
     return r.stdout
 
 
-def nord_api(path, *extra, error=None):
-    r = subprocess.run([*CURL, *extra, NORD_API + path], capture_output=True, text=True)
+def nord_api(path, *extra, stdin=None, error=None):
+    r = subprocess.run([*CURL, *extra, NORD_API + path], input=stdin, capture_output=True, text=True)
     return json.loads(r.stdout) if r.returncode == 0 else die(error or f"NordVPN API: {r.stderr.strip()}")
 
 
-def write_private(path, data):
-    with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def write(path, data, mode=0o600):
+    with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w") as f:
+        os.fchmod(f.fileno(), mode)
         f.write(data)
     os.replace(path + ".tmp", path)
 
 
 def load():
-    try:
-        with open(STATE) as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {"mode": "direct", "country": "NL"}
+    return {"mode": "direct", "country": "NL", **json.loads(read(STATE) or "{}")}
 
 
 def save(st):
-    write_private(STATE, json.dumps(st, indent=1))
+    write(STATE, json.dumps(st, indent=1))
 
 
 def countries():
@@ -79,21 +89,22 @@ def match(items, query, keys):
     return exact or [x for x in items if any(w.startswith(q) for k in keys for w in words(x[k]))]
 
 
+def one(found, query, missing):
+    if len(found) != 1:
+        die(f"{query!r} matches {', '.join(x['name'] for x in found)}" if found else missing)
+    return found[0]
+
+
 def find_country(query):
     found = match(countries(), query, ("code", "name"))
-    if len(found) != 1:
-        die(f"{query!r} matches {', '.join(c['name'] for c in found)}" if found else
-            f"unknown country {query!r}, see `exitvpn countries`")
-    return found[0]
+    return one(found, query, f"unknown country {query!r}, see `exitvpn countries`")
 
 
 def find_city(country, query):
     found = match(country["cities"], query.replace(" ", "-"), ("name", "dns_name")) or \
         match(country["cities"], query, ("name",))
-    if len(found) != 1:
-        die(f"{query!r} matches {', '.join(x['name'] for x in found)}" if found else
-            f"no city {query!r} in {country['name']}, see `exitvpn countries {country['code']}`")
-    return found[0]
+    hint = f"see `exitvpn countries {country['code'].lower()}`"
+    return one(found, query, f"no city {query!r} in {country['name']}, {hint}")
 
 
 def server_info(s):
@@ -106,12 +117,10 @@ def server_info(s):
 
 def nord_pick(country, city=None, exclude=None):
     c = find_country(country)
-    where = f"filters[country_id]={c['id']}"
-    if city:
-        where = f"filters[country_city_id]={find_city(c, city)['id']}"
+    where = f"filters[country_city_id]={find_city(c, city)['id']}" if city else f"filters[country_id]={c['id']}"
     servers = nord_api(f"/servers/recommendations?filters[servers_technologies][identifier]=wireguard_udp&{where}&limit=5")
     servers = [s for s in servers if s["hostname"] != exclude] or servers
-    return server_info(servers[0]) if servers else die(f"no NordLynx servers in {c['name']} {city or ''}")
+    return server_info(servers[0]) if servers else die(f"no NordLynx servers in {city + ', ' if city else ''}{c['name']}")
 
 
 def nord_server(hostname):
@@ -126,15 +135,20 @@ def nord_server(hostname):
 
 
 def warp_peer():
-    if not os.path.exists(WARP["reg"]):
-        die("WARP is not registered, run `exitvpn warp-register`")
-    with open(WARP["reg"]) as f:
-        d = json.load(f)
+    d = json.loads(read(WARP["reg"]) or die("WARP is not registered, run `exitvpn warp-register`"))
     cfg = d.get("result", d)["config"]
     peer, addrs = cfg["peers"][0], cfg["interface"]["addresses"]
     ip = peer["endpoint"]["v4"].rsplit(":", 1)[0]
     port = peer["endpoint"].get("host", ":2408").rsplit(":", 1)[1]
     return peer["public_key"], f"{ip}:{port}", [addrs["v4"] + "/32", addrs["v6"] + "/128"]
+
+
+def peer(st):
+    if st["mode"] == "warp":
+        return warp_peer()
+    s = st.get("nord") or die("no NordVPN server chosen, run `exitvpn use nord`")
+    os.path.exists(NORD["key"]) or die("no NordLynx key, run `exitvpn nord-login`")
+    return s["pubkey"], s["ip"] + ":51820", ["10.5.0.2/32"]
 
 
 def link_exists(ifname):
@@ -153,49 +167,49 @@ def wg_up(b, pubkey, endpoint, addrs, force):
     for a in addrs:
         run("ip", "addr", "add", a, "dev", i)
     run("ip", "link", "set", i, "mtu", str(b["mtu"]), "up")
-    with open(f"/run/exitvpn.{i}.since", "w") as f:
-        f.write(str(int(time.time())))
+    write(f"/run/exitvpn.{i}.since", str(int(time.time())), 0o644)
 
 
 def chain(name, hook, *rules):
     return f" chain {name} {{\n  type {hook}; policy accept;\n" + "".join(f"  {r}\n" for r in rules) + " }\n"
 
 
-def nft(mode, b, adblock):
+def nft(mode, b, adblock, redirect):
     dns = "meta l4proto { tcp, udp } th dport 53"
     chains = []
     if mode != "direct":
-        allowed = f'"{TS}"' + (f', "{b["ifname"]}"' if b else "")
+        allowed = ", ".join(f'"{i}"' for i in (TS, b and b["ifname"]) if i)
         chains.append(chain("forward", "filter hook forward priority -5",
                             f'iifname "{TS}" oifname != {{ {allowed} }} counter reject with icmpx type admin-prohibited'))
-    if adblock:
+    if redirect:
         chains += [chain("dns", "nat hook output priority -100", f'meta skuid "{AGH["user"]}" accept',
                          f'oifname != {{ "lo", "{TS}" }} {dns} counter redirect to :53'),
                    chain("dns-in", "nat hook prerouting priority -100", f'iifname "{TS}" {dns} redirect to :53'),
                    # tailscale drops 100.64/10 sources off tailscale0, and some LANs (CGNAT) live there
                    chain("dns-lo", "nat hook postrouting priority srcnat",
-                         f'oifname "lo" ip daddr 127.0.0.1 {dns} snat ip to 127.0.0.1'),
-                   chain("guard", "filter hook input priority -5",
-                         f'iifname != {{ "lo", "{TS}" }} meta l4proto {{ tcp, udp }} th dport {{ 53, {AGH["port"]} }} drop')]
+                         f'oifname "lo" ip daddr 127.0.0.1 {dns} snat ip to 127.0.0.1')]
     elif b:
         chains.append(chain("dns", "nat hook output priority -100",
                             f'meta nfproto ipv4 oifname != {{ "lo", "{TS}", "{b["ifname"]}" }} {dns} counter dnat ip to {b["dns"]}'))
+    if adblock:
+        chains.append(chain("guard", "filter hook input priority -5",
+                            f'iifname != {{ "lo", "{TS}" }} meta l4proto {{ tcp, udp }} th dport {{ 53, {AGH["port"]} }} drop'))
     if b:
         chains.append(chain("post", "nat hook postrouting priority srcnat", f'oifname "{b["ifname"]}" masquerade'))
     rules = "table inet exitvpn {\n" + "".join(chains) + "}\n" if chains else ""
     cache = "/run/exitvpn.nft"
     loaded = subprocess.run(["nft", "list", "table", "inet", "exitvpn"], capture_output=True).returncode == 0
-    if loaded == bool(rules) and os.path.exists(cache) and open(cache).read() == rules:
+    if loaded == bool(rules) and read(cache) == rules:
         return
     run("nft", "-f", "-", stdin="table inet exitvpn\ndelete table inet exitvpn\n" + rules)
-    with open(cache, "w") as f:
-        f.write(rules)
+    write(cache, rules, 0o644)
 
 
 def routes(mode, b):
     want = mode != "direct"
     for fam in ("-4", "-6"):
-        rule = run("ip", fam, "rule", "show", "pref", PREF).strip()
+        # the iif is "detached" while tailscale0 does not exist, e.g. at boot
+        rule = run("ip", fam, "rule", "show", "pref", PREF).replace(" [detached]", "").strip()
         if rule != (f"{PREF}:\tfrom all iif {TS} lookup {TABLE}" if want else ""):
             for _ in rule.splitlines():
                 run("ip", fam, "rule", "del", "pref", PREF, check=False)
@@ -227,12 +241,13 @@ def adblock_install():
     with tempfile.TemporaryDirectory(dir=os.path.dirname(AGH["bin"])) as tmp:
         run(*CURL, "-m", "300", "-L", "-o", f"{tmp}/{name}", f"{AGH['release']}/{name}")
         sums = {f.removeprefix("./"): h for h, f in (l.split() for l in run(*CURL, "-L", f"{AGH['release']}/checksums.txt")
-                                                      .splitlines() if l)}
+                                                      .splitlines() if l.strip())}
         with open(f"{tmp}/{name}", "rb") as f:
-            if hashlib.sha256(f.read()).hexdigest() != sums.get(name):
+            if hashlib.file_digest(f, "sha256").hexdigest() != sums.get(name):
                 die(f"{name} does not match its published checksum")
         with tarfile.open(f"{tmp}/{name}") as t:
-            m = next(m for m in t.getmembers() if m.name.endswith("AdGuardHome/AdGuardHome"))
+            m = next((m for m in t.getmembers() if m.isfile() and m.name.endswith("AdGuardHome/AdGuardHome")), None)
+            m or die(f"no AdGuardHome binary in {name}")
             m.name = "AdGuardHome"
             t.extract(m, tmp, filter="data")
         os.chmod(f"{tmp}/AdGuardHome", 0o755)
@@ -252,49 +267,56 @@ def agh(path, body=None, method=None, auth=True):
         with open(AGH["auth"]) as f:
             a = json.load(f)
         req.add_header("Authorization", "Basic " + base64.b64encode(f"{a['user']}:{a['password']}".encode()).decode())
-    with urllib.request.urlopen(req, timeout=5) as r:
-        out = r.read()
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            out = r.read()
+    except urllib.error.HTTPError as e:
+        raise OSError(f"{path}: HTTP {e.code} {e.read().decode(errors='replace').strip()}") from None
     return json.loads(out) if out.strip().startswith(b"{") else None
 
 
-def agh_wait(secs=30):
+def agh_wait(port, secs=30):
     for _ in range(secs * 2):
         try:
-            socket.create_connection(("127.0.0.1", AGH["port"]), timeout=1).close()
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
             return True
         except OSError:
             time.sleep(0.5)
     return False
 
 
+def agh_active():
+    return run("systemctl", "is-active", AGH["unit"], check=False).strip() == "active"
+
+
 def adblock_setup():
-    if os.path.exists(f"{AGH['dir']}/AdGuardHome.yaml"):
-        return
-    agh_wait() or die(f"AdGuard Home did not start, see `journalctl -u {AGH['unit']}`")
-    a = dict(user="admin", password=secrets.token_urlsafe(18))
-    write_private(AGH["auth"], json.dumps(a))
-    agh("/install/configure", dict(web=dict(ip="0.0.0.0", port=AGH["port"]), dns=dict(ip="0.0.0.0", port=53),
-                                   username=a["user"], password=a["password"]), auth=False)
-    agh_wait() or die("AdGuard Home did not come back after setup")
-    agh("/querylog/config/update", dict(enabled=True, interval=DAY_MS, anonymize_client_ip=False, ignored=[],
-                                        ignored_enabled=False), method="PUT")
-    agh("/stats/config/update", dict(enabled=True, interval=DAY_MS, ignored=[], ignored_enabled=False), method="PUT")
-    log(f"AdGuard Home is set up, log in as {a['user']} with the password from `exitvpn adblock`")
+    run("systemctl", "start", AGH["unit"])
+    if not os.path.exists(AGH["conf"]):
+        agh_wait(AGH["port"]) or die(f"AdGuard Home did not start, see `journalctl -u {AGH['unit']}`")
+        a = dict(user="admin", password=secrets.token_urlsafe(18))
+        write(AGH["auth"], json.dumps(a))
+        agh("/install/configure", dict(web=dict(ip="0.0.0.0", port=AGH["port"]), dns=dict(ip="0.0.0.0", port=53),
+                                       username=a["user"], password=a["password"]), auth=False)
+        agh_wait(53) or die(f"AdGuard Home DNS did not start, see `journalctl -u {AGH['unit']}`")
+        agh("/querylog/config/update", dict(enabled=True, interval=DAY_MS, anonymize_client_ip=False, ignored=[],
+                                            ignored_enabled=False), method="PUT")
+        agh("/stats/config/update", dict(enabled=True, interval=DAY_MS, ignored=[], ignored_enabled=False), method="PUT")
+        log(f"AdGuard Home is set up, log in as {a['user']} with the password from `exitvpn adblock`")
+    agh_wait(53) or die(f"AdGuard Home DNS is not answering, see `journalctl -u {AGH['unit']}`")
 
 
-def adblock_up(mode, b):
+def adblock_up(b, active):
     if not os.path.exists(AGH["bin"]):
         return log("adblock is on but AdGuard Home is missing, run `exitvpn adblock on`")
-    if run("systemctl", "is-active", AGH["unit"], check=False).strip() != "active":
-        run("systemctl", "enable", "--now", "--no-block", AGH["unit"])
-    if not os.path.exists(f"{AGH['dir']}/AdGuardHome.yaml"):
-        return
+    if not active:
+        # no waiting: at boot this runs before tailscaled, and the unit waits for network-online
+        return run("systemctl", "enable", "--now", "--no-block", AGH["unit"])
     want = [b["dns"]] if b else [DOH]
     try:
         if agh("/dns_info")["upstream_dns"] != want:
             agh("/dns_config", dict(upstream_dns=want))
     except OSError as e:
-        log(f"AdGuard Home is not answering yet ({e}), the next check will retry")
+        log(f"AdGuard Home API failed ({e}), the next check will retry")
 
 
 def adblock_down():
@@ -312,20 +334,19 @@ def adblock_stats():
 
 def apply(st, force=False):
     mode, b, ab = st["mode"], BACKENDS.get(st["mode"]), st.get("adblock", False)
-    if mode == "nord":
-        if not os.path.exists(NORD["key"]):
-            die("no NordLynx key, run `exitvpn nord-login`")
-        peer = st["nord"]["pubkey"], st["nord"]["ip"] + ":51820", ["10.5.0.2/32"]
-    elif mode == "warp":
-        peer = warp_peer()
-    nft(mode, b, ab)
+    if not ab:
+        adblock_down()
+    # DNS goes to AdGuard Home only while it runs, so a crash does not take DNS down with it
+    active = ab and agh_active() and os.path.exists(AGH["conf"])
+    nft(mode, b, ab, active)
     if b:
-        wg_up(b, *peer, force)
+        wg_up(b, *peer(st), force)
     routes(mode, b)
     for other in BACKENDS.values():
         if other is not b and link_exists(other["ifname"]):
             run("ip", "link", "del", other["ifname"])
-    adblock_up(mode, b) if ab else adblock_down()
+    if ab:
+        adblock_up(b, active)
     write_metrics(st)
 
 
@@ -334,37 +355,39 @@ def nft_packets(chain):
     return int(out.split("packets ")[1].split()[0]) if "packets " in out else 0
 
 
+def label(v):
+    return str(v).replace("\\", r"\\").replace('"', r"\"").replace("\n", r"\n")
+
+
 def write_metrics(st):
     if not os.path.isdir(os.path.dirname(METRICS)):
         return
-    mode, b = st["mode"], BACKENDS.get(st["mode"])
+    mode, b, ab = st["mode"], BACKENDS.get(st["mode"]), st.get("adblock", False)
     up = bool(b) and link_exists(b["ifname"])
-    age = handshake_age(b["ifname"]) if up else None
-    m = [("exitvpn_mode", "gauge", "Active mode", [(f'mode="{x}"', int(x == mode))
-                                                  for x in ("nord", "warp", "block", "direct")]),
-         ("exitvpn_tunnel_up", "gauge", "Tunnel interface exists", [("", int(up))]),
-         ("exitvpn_killswitch_blocked_packets_total", "counter", "Exit packets rejected by the kill switch",
-          [("", nft_packets("forward"))]),
-         ("exitvpn_dns_redirected_packets_total", "counter",
-          "DNS packets redirected to the ad blocker, or else to the tunnel's resolver", [("", nft_packets("dns"))]),
-         ("exitvpn_reconnects_total", "counter", "Reconnects by the health check", [("", st.get("reconnects", 0))]),
-         ("exitvpn_adblock_enabled", "gauge", "Ad blocking is on", [("", int(st.get("adblock", False)))])]
-    s = adblock_stats() if st.get("adblock") else None
+    m = [("mode", "gauge", "Active mode", [(f'mode="{x}"', int(x == mode)) for x in MODES]),
+         ("tunnel_up", "gauge", "Tunnel interface exists", int(up)),
+         ("killswitch_blocked_packets_total", "counter", "Exit packets rejected by the kill switch",
+          nft_packets("forward")),
+         ("dns_redirected_packets_total", "counter",
+          "DNS packets redirected to the ad blocker, or else to the tunnel's resolver", nft_packets("dns")),
+         ("reconnects_total", "counter", "Reconnects by the health check", st.get("reconnects", 0)),
+         ("adblock_enabled", "gauge", "Ad blocking is on", int(ab))]
+    s = ab and adblock_stats()
     if s:
-        m += [("exitvpn_adblock_queries", "gauge", "DNS queries in the last 24 hours", [("", s[0])]),
-              ("exitvpn_adblock_blocked", "gauge", "DNS queries blocked in the last 24 hours", [("", s[1])])]
+        m += [("adblock_queries", "gauge", "DNS queries in the last 24 hours", s[0]),
+              ("adblock_blocked", "gauge", "DNS queries blocked in the last 24 hours", s[1])]
+    age = handshake_age(b["ifname"]) if up else None
     if age is not None:
-        m.append(("exitvpn_handshake_age_seconds", "gauge", "Seconds since the last handshake", [("", round(age))]))
-    if mode == "nord":
-        s = st["nord"]
-        m.append(("exitvpn_server_info", "gauge", "Current NordVPN server",
-                  [(f'hostname="{s["hostname"]}",country="{s["country"]}",city="{s["city"]}"', 1)]))
-    text = "".join(f"# HELP {n} {h}\n# TYPE {n} {t}\n" + "".join(f"{n}{{{l}}} {v}\n" if l else f"{n} {v}\n"
-                                                              for l, v in vals) for n, t, h, vals in m)
-    with open(METRICS + ".tmp", "w") as f:
-        f.write(text)
-    os.chmod(METRICS + ".tmp", 0o644)
-    os.replace(METRICS + ".tmp", METRICS)
+        m.append(("handshake_age_seconds", "gauge", "Seconds since the last handshake", round(age)))
+    if mode == "nord" and (srv := st.get("nord")):
+        m.append(("server_info", "gauge", "Current NordVPN server",
+                  [(",".join(f'{k}="{label(srv[k])}"' for k in ("hostname", "country", "city")), 1)]))
+    text = ""
+    for n, kind, doc, vals in m:
+        text += f"# HELP exitvpn_{n} {doc}\n# TYPE exitvpn_{n} {kind}\n"
+        for l, v in vals if isinstance(vals, list) else [("", vals)]:
+            text += f"exitvpn_{n}{{{l}}} {v}\n" if l else f"exitvpn_{n} {v}\n"
+    write(METRICS, text, 0o644)
 
 
 def handshake_age(ifname):
@@ -384,8 +407,7 @@ def human(n):
 def cmd_status(st, a):
     mode, b = st["mode"], BACKENDS.get(st["mode"])
     print(f"mode:       {mode}")
-    if mode == "nord":
-        s = st["nord"]
+    if mode == "nord" and (s := st.get("nord")):
         print(f"server:     {s['hostname']} ({s['city']}, {s['country']})")
     if b and not link_exists(b["ifname"]):
         print(f"tunnel:     {b['ifname']} is down, exit clients are offline")
@@ -394,10 +416,7 @@ def cmd_status(st, a):
         rx, tx = (int(x) for x in run("wg", "show", b["ifname"], "transfer").split()[1:3])
         print(f"tunnel:     {b['ifname']}, handshake {'never' if age is None else f'{age:.0f}s ago'}, "
               f"rx {human(rx)}, tx {human(tx)}")
-    if mode == "direct":
-        print("killswitch: off")
-    else:
-        print(f"killswitch: on, {nft_packets('forward')} packets blocked")
+    print("killswitch: off" if mode == "direct" else f"killswitch: on, {nft_packets('forward')} packets blocked")
     print_adblock(st)
     if mode == "block":
         return
@@ -405,12 +424,7 @@ def cmd_status(st, a):
     out = subprocess.run([*CURL, "-m", "8", *via, "https://www.cloudflare.com/cdn-cgi/trace"],
                          capture_output=True, text=True).stdout
     d = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-    print(f"exit IP:    {d['ip']} ({d['loc']})" if d else "exit IP:    unreachable")
-
-
-def adblock_url():
-    ip = run("tailscale", "ip", "-4", check=False).split()
-    return f"http://{ip[0] if ip else '<tailscale-ip>'}:{AGH['port']}"
+    print(f"exit IP:    {d['ip']} ({d.get('loc', '?')})" if "ip" in d else "exit IP:    unreachable")
 
 
 def print_adblock(st):
@@ -421,23 +435,29 @@ def print_adblock(st):
 
 
 def cmd_adblock(st, a):
-    if a.state == "on":
-        if not os.path.exists(AGH["bin"]):
-            adblock_install()
-        st["adblock"] = True
-        apply(st)
-        adblock_setup()
-        adblock_up(st["mode"], BACKENDS.get(st["mode"]))
-        save(st)
-    elif a.state == "off":
-        st["adblock"] = False
+    if a.state:
+        st["adblock"] = a.state == "on"
+        if st["adblock"]:
+            os.path.exists(AGH["bin"]) or adblock_install()
+            apply(st)  # the guard chain must be up before the setup wizard listens
+            try:
+                adblock_setup()
+            except OSError as e:
+                die(f"AdGuard Home setup failed: {e}")
         apply(st)
         save(st)
     print_adblock(st)
-    if st.get("adblock") and os.path.exists(AGH["auth"]):
-        with open(AGH["auth"]) as f:
-            auth = json.load(f)
-        print(f"dashboard:  {adblock_url()}  (user {auth['user']}, password {auth['password']})")
+    auth = st.get("adblock") and read(AGH["auth"])
+    if auth:
+        auth = json.loads(auth)
+        ip = run("tailscale", "ip", "-4", check=False).split()
+        print(f"dashboard:  http://{ip[0] if ip else '<tailscale-ip>'}:{AGH['port']}  "
+              f"(user {auth['user']}, password {auth['password']})")
+
+
+def connect(st):
+    apply(st, force=True)
+    save(st)
 
 
 def cmd_use(st, a):
@@ -449,30 +469,28 @@ def cmd_use(st, a):
             st["country"], st["city"] = a.country, a.city
         elif a.city:
             st["city"] = a.city
-        st["nord"] = nord_pick(st.get("country", "NL"), st.get("city"))
-    apply(st, force=True)
-    save(st)
+        st["nord"] = nord_pick(st["country"], st.get("city"))
+    connect(st)
     if a.mode == "direct":
         log("direct mode: exit clients use the local uplink without a VPN")
 
 
-def cmd_country(st, a):
-    a.mode = "nord"
-    cmd_use(st, a)
-
-
 def cmd_server(st, a):
-    st.update(mode="nord", nord=nord_server(a.hostname), city=None)
-    st["country"] = st["nord"]["country"]
-    apply(st, force=True)
-    save(st)
+    s = nord_server(a.hostname)
+    st.update(mode="nord", nord=s, country=s["country"], city=None)
+    connect(st)
 
 
 def cmd_restart(st, a):
+    old = st.get("nord")
     if st["mode"] == "nord" and not a.same:
-        st["nord"] = nord_pick(st.get("country", "NL"), st.get("city"), exclude=st["nord"]["hostname"])
-    apply(st, force=True)
-    save(st)
+        try:
+            st["nord"] = nord_pick(st["country"], st.get("city"), exclude=old and old["hostname"])
+        except Fail as e:
+            if not old:
+                raise
+            log(f"{e}, reconnecting to {old['hostname']}")
+    connect(st)
 
 
 def cmd_countries(st, a):
@@ -484,8 +502,8 @@ def cmd_countries(st, a):
         print(f"{c['name']} ({c['code']}), {c['serverCount']} servers\n")
         for x in sorted(c["cities"], key=lambda x: x["name"]):
             print(f"  {x['name']:<22} {x['serverCount']:>4}")
-        city = f" --city {shlex.quote(max(c['cities'], key=lambda x: x['serverCount'])['name'].lower())}" if len(c["cities"]) > 1 else ""
-        print(f"\nuse: exitvpn country {c['code'].lower()}{city}")
+        top = max(c["cities"], key=lambda x: x["serverCount"])["name"].lower()
+        print(f"\nuse: exitvpn country {c['code'].lower()}" + (f" --city {shlex.quote(top)}" if len(c["cities"]) > 1 else ""))
         return
     print(f"CODE  {'COUNTRY':<26}SERVERS  CITIES")
     for c in sorted(found, key=lambda c: c["name"]):
@@ -497,11 +515,8 @@ def cmd_check(st, a):
     if b:
         i = b["ifname"]
         age = handshake_age(i)
-        try:
-            since = int(open(f"/run/exitvpn.{i}.since").read())
-        except (OSError, ValueError):
-            since = 0
-        starting = age is None and link_exists(i) and time.time() - since < STALE
+        since = read(f"/run/exitvpn.{i}.since")
+        starting = age is None and link_exists(i) and since and since.isdigit() and time.time() - int(since) < STALE
         if not starting and (age is None or age > STALE):
             log(f"{i} has no recent handshake, reconnecting")
             st["reconnects"] = st.get("reconnects", 0) + 1
@@ -512,7 +527,7 @@ def cmd_check(st, a):
 
 def cmd_nord_login(st, a):
     if a.token_file and a.token_file != "-":
-        token = open(a.token_file).read()
+        token = read(a.token_file) or die(f"cannot read {a.token_file}")
     elif a.token_file or not sys.stdin.isatty():
         token = sys.stdin.read()
     else:
@@ -521,61 +536,73 @@ def cmd_nord_login(st, a):
         except (EOFError, KeyboardInterrupt):
             die("cancelled")
     token = token.strip() or die("empty token")
-    key = nord_api("/users/services/credentials", "-u", f"token:{token}",
+    # pass the token in a curl config on stdin, so it never shows up in the process list
+    conf = 'user = "token:{}"\n'.format(token.replace("\\", "\\\\").replace('"', '\\"'))
+    key = nord_api("/users/services/credentials", "-K", "-", stdin=conf,
                    error="NordVPN rejected the token").get("nordlynx_private_key")
-    write_private(NORD["key"], (key or die("no NordLynx key in the response, check the token")) + "\n")
+    write(NORD["key"], (key or die("no NordLynx key in the response, check the token")) + "\n")
     log(f"NordLynx key saved to {NORD['key']}")
 
 
 def cmd_warp_register(st, a):
     if not os.path.exists(WARP["key"]):
-        write_private(WARP["key"], run("wg", "genkey"))
-    pub = run("wg", "pubkey", stdin=open(WARP["key"]).read()).strip()
+        write(WARP["key"], run("wg", "genkey"))
+    pub = run("wg", "pubkey", stdin=read(WARP["key"])).strip()
     body = json.dumps(dict(key=pub, install_id="", fcm_token="", model="PC", serial_number="", locale="en_US",
                            tos=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())))
     out = run(*CURL, "-X", "POST", "https://api.cloudflareclient.com/v0a2158/reg", "-H", "User-Agent: okhttp/3.12.1",
               "-H", "CF-Client-Version: a-6.10-2158", "-H", "Content-Type: application/json", "-d", body)
-    write_private(WARP["reg"], out)
+    write(WARP["reg"], out)
     log(f"WARP registered, endpoint {warp_peer()[1]}")
 
 
-def main():
+def parse(argv):
     p = argparse.ArgumentParser(prog="exitvpn", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", metavar="command")
+    p.set_defaults(fn=cmd_status)
+    sub = p.add_subparsers(metavar="command")
     sub.add_parser("status", help="show mode, server, tunnel and exit IP (default)")
     c = sub.add_parser("use", help="switch mode: nord [COUNTRY] | warp | block | direct")
-    c.add_argument("mode", choices=["nord", "warp", "block", "direct"])
+    c.add_argument("mode", choices=MODES)
     c.add_argument("country", nargs="?")
     c.add_argument("--city")
+    c.set_defaults(fn=cmd_use)
     c = sub.add_parser("country", help="use NordVPN in a country, e.g. `country de --city berlin`")
     c.add_argument("country")
     c.add_argument("--city")
+    c.set_defaults(fn=cmd_use, mode="nord")
     c = sub.add_parser("server", help="use a specific NordVPN server, e.g. nl1304")
     c.add_argument("hostname")
+    c.set_defaults(fn=cmd_server)
     c = sub.add_parser("restart", help="reconnect; nord picks a fresh server unless --same")
     c.add_argument("--same", action="store_true")
+    c.set_defaults(fn=cmd_restart)
     c = sub.add_parser("countries", help="list NordVPN countries, or the cities of one, e.g. `countries us`")
     c.add_argument("query", nargs="?", help="country code or (part of a) name")
+    c.set_defaults(fn=cmd_countries)
     c = sub.add_parser("nord-login", help="fetch your NordLynx key with a NordVPN access token")
     c.add_argument("token_file", nargs="?", help="read the token from a file, or - for stdin (default: prompt)")
-    sub.add_parser("warp-register", help="register a free WARP device")
+    c.set_defaults(fn=cmd_nord_login)
+    sub.add_parser("warp-register", help="register a free WARP device").set_defaults(fn=cmd_warp_register)
     c = sub.add_parser("adblock", help="block ads and trackers with AdGuard Home: on | off (default: show)")
     c.add_argument("state", nargs="?", choices=["on", "off"])
-    sub.add_parser("apply", help="re-apply the saved state (boot)")
-    sub.add_parser("check", help="reconnect a stale tunnel (timer)")
-    a = p.parse_args()
+    c.set_defaults(fn=cmd_adblock)
+    sub.add_parser("apply", help="re-apply the saved state (boot)").set_defaults(fn=lambda st, a: apply(st))
+    sub.add_parser("check", help="reconnect a stale tunnel (timer)").set_defaults(fn=cmd_check)
+    return p.parse_args(argv)
+
+
+def main():
+    a = parse(sys.argv[1:])
     if os.geteuid():
         os.execvp("sudo", ["sudo", os.path.realpath(sys.argv[0]), *sys.argv[1:]])
     os.makedirs(DIR, mode=0o700, exist_ok=True)
-    cmd = a.cmd or "status"
     lock = open("/run/exitvpn.lock", "w")
-    if cmd not in ("status", "countries"):
+    if a.fn not in (cmd_status, cmd_countries):
         fcntl.flock(lock, fcntl.LOCK_EX)
-    handlers = {"status": cmd_status, "use": cmd_use, "country": cmd_country, "server": cmd_server,
-                "restart": cmd_restart, "countries": cmd_countries, "nord-login": cmd_nord_login,
-                "warp-register": cmd_warp_register, "adblock": cmd_adblock, "apply": lambda st, a: apply(st),
-                "check": cmd_check}
-    handlers[cmd](load(), a)
+    try:
+        a.fn(load(), a)
+    except Fail as e:
+        sys.exit(f"exitvpn: {e}")
 
 
 if __name__ == "__main__":

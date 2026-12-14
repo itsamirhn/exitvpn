@@ -4,12 +4,12 @@ set -eu
 cd "$(dirname "$0")"
 
 missing=""
-for tool in wg:wireguard-tools nft:nftables curl:curl python3:python3; do
+for tool in wg:wireguard-tools nft:nftables curl:curl python3:python3 ip:iproute2; do
     command -v "${tool%%:*}" >/dev/null || missing="$missing ${tool#*:}"
 done
 if [ -n "$missing" ]; then
     command -v apt-get >/dev/null || { echo "please install:$missing"; exit 1; }
-    apt-get install -y --no-install-recommends $missing
+    apt-get update -q && apt-get install -y --no-install-recommends $missing
 fi
 
 install -m755 exitvpn /usr/local/bin/exitvpn
